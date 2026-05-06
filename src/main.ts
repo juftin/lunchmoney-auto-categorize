@@ -27,6 +27,8 @@ type LMTransaction = {
   status?: string | null;
   is_group?: boolean;
   parent_id?: number | null;
+  has_children?: boolean;
+  is_parent?: boolean;
   external_id?: string | null;
   plaid_metadata?:
     | string
@@ -413,6 +415,15 @@ async function getCategories(token: string): Promise<LMCategory[]> {
   return (data.categories || []).filter(c => !c.is_group && !c.archived);
 }
 
+function isUncategorizedCategorizationCandidate(transaction: LMTransaction): boolean {
+  return (
+    !transaction.is_group &&
+    !transaction.has_children &&
+    !transaction.is_parent &&
+    transaction.category_id === null
+  );
+}
+
 async function getTransactions(
   token: string,
   start: string,
@@ -428,7 +439,7 @@ async function getTransactions(
     token,
     `/transactions?${params.toString()}`
   );
-  return (data.transactions || []).filter(t => !t.is_group && t.category_id === null);
+  return (data.transactions || []).filter(isUncategorizedCategorizationCandidate);
 }
 
 async function updateTransactionCategory(
