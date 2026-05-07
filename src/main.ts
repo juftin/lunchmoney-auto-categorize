@@ -23,6 +23,9 @@ type LMTransaction = {
   amount: number; // positive number
   currency?: string | null;
   notes?: string | null;
+  asset_id?: number | null;
+  plaid_account_id?: number | null;
+  account_name?: string | null;
   category_id: number | null;
   status?: string | null;
   is_group?: boolean;
@@ -79,10 +82,31 @@ type LMTransaction = {
 
 // Add a small type for suggestions
 type CategorySuggestion = { name: string; justification?: string; confidence?: number | null };
+type CategorizationChoice = { categoryId: number; notes: string | null };
+type BulkSuggestionResult = { transactionId: number; suggestions: CategorySuggestion[] };
+type BulkCategorizationChoice = CategorizationChoice & { transactionId: number };
+type BulkTransactionReview = {
+  transaction: LMTransaction;
+  suggestions: CategorySuggestion[];
+  selectedCategoryId: number | null;
+};
+type LMAccount = {
+  id: number;
+  name?: string | null;
+  display_name?: string | null;
+  institution_name?: string | null;
+};
 
 // Provider/model presets
 type ProviderId = "openai" | "anthropic" | "google";
 type ModelConfig = { name: string; temperature: number };
+const DEPRECATED_MODEL_IDS = new Set([
+  "claude-3-5-haiku-latest",
+  "claude-3-5-haiku-20241022",
+  "claude-4-sonnet-latest",
+  "claude-sonnet-4-20250514",
+]);
+
 const PROVIDERS: { id: ProviderId; name: string; models: ModelConfig[]; keyHint: string }[] = [
   {
     id: "openai",
@@ -100,8 +124,8 @@ const PROVIDERS: { id: ProviderId; name: string; models: ModelConfig[]; keyHint:
     id: "anthropic",
     name: "Anthropic",
     models: [
-      { name: "claude-3-5-haiku-latest", temperature: 0 },
-      { name: "claude-4-sonnet-latest", temperature: 0 },
+      { name: "claude-haiku-4-5-20251001", temperature: 0 },
+      { name: "claude-sonnet-4-6", temperature: 0 },
     ],
     keyHint: "anth-...",
   },
@@ -286,7 +310,7 @@ function populateModelSelect(providerId: ProviderId, preselect?: string) {
 
   // If there's a saved custom model, add it
   const savedCustomModel = localStorage.getItem("custom_model");
-  if (savedCustomModel && savedCustomModel.trim()) {
+  if (savedCustomModel && savedCustomModel.trim() && !DEPRECATED_MODEL_IDS.has(savedCustomModel)) {
     const customModelOpt = document.createElement("option");
     customModelOpt.value = savedCustomModel;
     customModelOpt.textContent = savedCustomModel;
@@ -300,7 +324,7 @@ function populateModelSelect(providerId: ProviderId, preselect?: string) {
   customOpt.textContent = "Custom model...";
   sel.appendChild(customOpt);
 
-  if (!preselect && sel.firstChild && sel instanceof HTMLSelectElement) {
+  if (sel.selectedIndex < 0 && sel.firstChild && sel instanceof HTMLSelectElement) {
     sel.selectedIndex = 0;
   }
 }
@@ -413,6 +437,59 @@ async function getCategories(token: string): Promise<LMCategory[]> {
   return (data.categories || []).filter(c => !c.is_group && !c.archived);
 }
 
+type AccountNameLookup = {
+  assetNames: Map<number, string>;
+  plaidAccountNames: Map<number, string>;
+};
+
+function accountDisplayName(account: LMAccount): string {
+  return (
+    account.display_name || account.name || account.institution_name || `Account ${account.id}`
+  );
+}
+
+async function getAccountNameLookup(token: string): Promise<AccountNameLookup> {
+  const lookup: AccountNameLookup = {
+    assetNames: new Map(),
+    plaidAccountNames: new Map(),
+  };
+
+  try {
+    const data = await lmFetch<{ assets: LMAccount[] }>(token, "/assets");
+    for (const account of data.assets || []) {
+      lookup.assetNames.set(account.id, accountDisplayName(account));
+    }
+  } catch (error) {
+    console.warn("Could not fetch manual account names", error);
+  }
+
+  try {
+    const data = await lmFetch<{ plaid_accounts: LMAccount[] }>(token, "/plaid_accounts");
+    for (const account of data.plaid_accounts || []) {
+      lookup.plaidAccountNames.set(account.id, accountDisplayName(account));
+    }
+  } catch (error) {
+    console.warn("Could not fetch Plaid account names", error);
+  }
+
+  return lookup;
+}
+
+function attachAccountNames(
+  transactions: LMTransaction[],
+  lookup: AccountNameLookup
+): LMTransaction[] {
+  return transactions.map(transaction => ({
+    ...transaction,
+    account_name:
+      (transaction.asset_id ? lookup.assetNames.get(transaction.asset_id) : undefined) ||
+      (transaction.plaid_account_id
+        ? lookup.plaidAccountNames.get(transaction.plaid_account_id)
+        : undefined) ||
+      null,
+  }));
+}
+
 async function getTransactions(
   token: string,
   start: string,
@@ -431,16 +508,17 @@ async function getTransactions(
   return (data.transactions || []).filter(t => !t.is_group && t.category_id === null);
 }
 
-async function updateTransactionCategory(
+async function updateTransaction(
   token: string,
   id: number,
-  categoryId: number
+  choice: CategorizationChoice
 ): Promise<void> {
   await lmFetch(token, `/transactions/${id}`, {
     method: "PUT",
     body: JSON.stringify({
       transaction: {
-        category_id: categoryId,
+        category_id: choice.categoryId,
+        notes: choice.notes,
       },
     }),
   });
@@ -525,6 +603,7 @@ function buildTransactionPrompt(t: LMTransaction): string {
     `- Amount: ${t.amount}`,
     `- Currency: ${t.currency ?? plaidMeta?.iso_currency_code ?? ""}`,
     `- Date: ${t.date}`,
+    `- Account: ${t.account_name ?? "Unknown"}`,
     `- Notes: ${t.notes ?? ""}`,
     `- Plaid Category: ${plaidCategory}${catId ? ` (#${catId})` : ""}`,
     `- Personal Finance Category: ${_pfc}${pfcConfidence ? ` (${pfcConfidence} confidence)` : ""}`,
@@ -538,6 +617,39 @@ function buildTransactionPrompt(t: LMTransaction): string {
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+function buildBatchTransactionPrompt(transactions: LMTransaction[]): string {
+  return [
+    "Please categorize these transactions.",
+    "Return ONLY valid JSON. Do not wrap it in Markdown fences or include commentary.",
+    "Use this exact JSON shape:",
+    `{ "results": { "123": [ { "name": "Exact Category", "justification": "Short reason", "confidence": 0.85 } ] } }`,
+    "The result keys must be transaction IDs as strings.",
+    "Include exactly 3 suggestions per transaction, sorted by confidence.",
+    "Use only exact category names from the provided list.",
+    "",
+    "TRANSACTIONS:",
+    transactions
+      .map(t => {
+        const plaidMeta = parsePlaidMetadata(t.plaid_metadata);
+        const merchant = plaidMeta?.merchant_name || plaidMeta?.name || t.payee || "Unknown";
+        const plaidCategory = plaidMeta?.category?.join(", ") || "Unknown";
+        const currency = t.currency ?? plaidMeta?.iso_currency_code ?? "";
+        return [
+          `ID: ${t.id}`,
+          `Payee: ${t.payee ?? "Unknown"}`,
+          `Merchant: ${merchant}`,
+          `Amount: ${t.amount}`,
+          `Currency: ${currency}`,
+          `Date: ${t.date}`,
+          `Account: ${t.account_name ?? "Unknown"}`,
+          `Notes: ${t.notes ?? ""}`,
+          `Plaid Category: ${plaidCategory}`,
+        ].join(" | ");
+      })
+      .join("\n"),
+  ].join("\n");
 }
 
 // --- LangChain-powered suggestions ---
@@ -566,6 +678,7 @@ async function chooseCategoryOptions(
         dangerouslyAllowBrowser: true,
       },
     });
+    (llm as unknown as { topP?: number }).topP = undefined;
   } else {
     llm = new ChatGoogleGenerativeAI({ apiKey, model, temperature });
   }
@@ -650,6 +763,117 @@ function matchCategoryId(name: string, categories: LMCategory[]): number | null 
   return found ? found.id : null;
 }
 
+function suggestionFromUnknown(value: any): CategorySuggestion {
+  return {
+    name: String(value?.name ?? "").trim(),
+    justification: value?.justification ? String(value.justification).trim() : undefined,
+    confidence: typeof value?.confidence === "number" ? value.confidence : null,
+  };
+}
+
+function parseBulkSuggestionResponse(raw: string): BulkSuggestionResult[] {
+  const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(raw);
+  const jsonText = (fenced ? fenced[1] : raw).trim();
+  const candidates = [jsonText];
+  const start = jsonText.indexOf("{");
+  const end = jsonText.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    candidates.push(jsonText.slice(start, end + 1));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      const results = (parsed as any)?.results;
+      if (results && typeof results === "object" && !Array.isArray(results)) {
+        return Object.entries(results)
+          .map(([id, suggestions]) => ({
+            transactionId: Number(id),
+            suggestions: (Array.isArray(suggestions) ? suggestions : [])
+              .map(suggestionFromUnknown)
+              .filter((suggestion: CategorySuggestion) => suggestion.name.length > 0)
+              .slice(0, 3),
+          }))
+          .filter((item: BulkSuggestionResult) => Number.isFinite(item.transactionId));
+      }
+
+      const arr = Array.isArray((parsed as any)?.transactions) ? (parsed as any).transactions : [];
+      return arr
+        .map((item: any) => ({
+          transactionId: Number(item?.id),
+          suggestions: (Array.isArray(item?.suggestions) ? item.suggestions : [])
+            .map(suggestionFromUnknown)
+            .filter((suggestion: CategorySuggestion) => suggestion.name.length > 0)
+            .slice(0, 3),
+        }))
+        .filter((item: BulkSuggestionResult) => Number.isFinite(item.transactionId));
+    } catch (error) {
+      console.warn("Failed to parse bulk AI JSON candidate", error, candidate);
+    }
+  }
+
+  return [];
+}
+
+async function chooseBatchCategoryOptions(
+  provider: ProviderId,
+  model: string,
+  apiKey: string,
+  systemPrompt: string,
+  transactionPrompt: string
+): Promise<BulkSuggestionResult[]> {
+  let llm:
+    | InstanceType<typeof ChatOpenAI>
+    | InstanceType<typeof ChatAnthropic>
+    | InstanceType<typeof ChatGoogleGenerativeAI>;
+
+  const temperature = getModelTemperature(provider, model);
+
+  if (provider === "openai") {
+    llm = new ChatOpenAI({ apiKey, model, temperature });
+  } else if (provider === "anthropic") {
+    llm = new ChatAnthropic({
+      apiKey: apiKey,
+      modelName: model,
+      temperature: temperature,
+      clientOptions: {
+        dangerouslyAllowBrowser: true,
+      },
+    });
+    (llm as unknown as { topP?: number }).topP = undefined;
+  } else {
+    llm = new ChatGoogleGenerativeAI({ apiKey, model, temperature });
+  }
+
+  if (cancelled) {
+    throw new Error("Operation cancelled");
+  }
+
+  const result = await llm.invoke([
+    {
+      role: "system",
+      content: systemPrompt,
+    },
+    { role: "user", content: transactionPrompt },
+  ]);
+
+  if (cancelled) {
+    throw new Error("Operation cancelled");
+  }
+
+  const content = Array.isArray((result as { content?: unknown }).content)
+    ? (result as { content: { text?: string }[] }).content
+        .map((c: { text?: string }) => (typeof c?.text === "string" ? c.text : String(c ?? "")))
+        .join("\n")
+    : String((result as { content?: unknown }).content ?? "");
+
+  const raw = content.trim();
+  if (!raw) return [];
+
+  console.debug("Raw bulk AI response", raw);
+  return parseBulkSuggestionResponse(raw);
+}
+
 function validateCategorySuggestions(
   suggestions: CategorySuggestion[],
   categories: LMCategory[]
@@ -665,6 +889,10 @@ function validateCategorySuggestions(
   });
 }
 
+function setBulkDialogMode(enabled: boolean) {
+  $("#dialog").classList.toggle("bulk-dialog", enabled);
+}
+
 function openModal() {
   $("#modal").classList.add("show");
   $("#modal").setAttribute("aria-hidden", "false");
@@ -673,6 +901,7 @@ function openModal() {
 function closeModal() {
   $("#modal").classList.remove("show");
   $("#modal").setAttribute("aria-hidden", "true");
+  setBulkDialogMode(false);
   hideModalLoading(); // Clear loading state when modal closes
 }
 
@@ -786,6 +1015,20 @@ function renderTransactionCard(container: HTMLElement, t: LMTransaction): void {
   rowAmt.appendChild(vAmt);
   details.appendChild(rowAmt);
 
+  if (t.account_name) {
+    const rowAccount = document.createElement("div");
+    rowAccount.className = "tx-detail-row";
+    const lAccount = document.createElement("span");
+    lAccount.className = "tx-detail-label";
+    lAccount.textContent = "Account:";
+    const vAccount = document.createElement("span");
+    vAccount.className = "tx-detail-value";
+    vAccount.textContent = t.account_name;
+    rowAccount.appendChild(lAccount);
+    rowAccount.appendChild(vAccount);
+    details.appendChild(rowAccount);
+  }
+
   if (plaidCategory) {
     const rowPlaid = document.createElement("div");
     rowPlaid.className = "tx-detail-row";
@@ -800,22 +1043,335 @@ function renderTransactionCard(container: HTMLElement, t: LMTransaction): void {
     details.appendChild(rowPlaid);
   }
 
-  if (t.notes && t.notes.trim()) {
-    const rowNotes = document.createElement("div");
-    rowNotes.className = "tx-detail-row";
-    const lNotes = document.createElement("span");
-    lNotes.className = "tx-detail-label";
-    lNotes.textContent = "Notes:";
-    const vNotes = document.createElement("span");
-    vNotes.className = "tx-detail-value";
-    vNotes.style.fontStyle = "italic";
-    vNotes.textContent = t.notes;
-    rowNotes.appendChild(lNotes);
-    rowNotes.appendChild(vNotes);
-    details.appendChild(rowNotes);
+  container.appendChild(details);
+}
+
+function categoryOptionLabel(suggestion: CategorySuggestion): string {
+  const rawConf =
+    typeof suggestion.confidence === "number" && Number.isFinite(suggestion.confidence)
+      ? suggestion.confidence
+      : null;
+  const norm = rawConf === null ? null : rawConf > 1 ? rawConf / 100 : rawConf;
+  const confidence = norm === null ? "" : ` (${Math.round(Math.max(0, Math.min(1, norm)) * 100)}%)`;
+  return `${suggestion.name}${confidence}`;
+}
+
+function populateBulkCategorySelect(
+  select: HTMLSelectElement,
+  categories: LMCategory[],
+  suggestions: CategorySuggestion[],
+  selectedCategoryId: number | null
+) {
+  clearSelect(select);
+
+  const optNone = document.createElement("option");
+  optNone.value = "";
+  optNone.textContent = "— Choose a category —";
+  select.appendChild(optNone);
+
+  const validSuggestions = suggestions
+    .map(suggestion => ({ suggestion, categoryId: matchCategoryId(suggestion.name, categories) }))
+    .filter((item): item is { suggestion: CategorySuggestion; categoryId: number } =>
+      Boolean(item.categoryId)
+    );
+
+  if (validSuggestions.length) {
+    const suggestedGroup = document.createElement("optgroup");
+    suggestedGroup.label = "AI recommendations";
+    for (const { suggestion, categoryId } of validSuggestions) {
+      const opt = document.createElement("option");
+      opt.value = String(categoryId);
+      opt.textContent = categoryOptionLabel(suggestion);
+      suggestedGroup.appendChild(opt);
+    }
+    select.appendChild(suggestedGroup);
   }
 
-  container.appendChild(details);
+  const allGroup = document.createElement("optgroup");
+  allGroup.label = "All categories";
+  const sorted = [...categories].sort((a, b) => a.name.localeCompare(b.name));
+  for (const category of sorted) {
+    const opt = document.createElement("option");
+    opt.value = String(category.id);
+    opt.textContent = category.name;
+    allGroup.appendChild(opt);
+  }
+  select.appendChild(allGroup);
+
+  if (selectedCategoryId) {
+    select.value = String(selectedCategoryId);
+  }
+}
+
+function renderBulkReview(
+  container: HTMLElement,
+  reviews: BulkTransactionReview[],
+  categories: LMCategory[]
+) {
+  while (container.firstChild) container.removeChild(container.firstChild);
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "bulk-toolbar";
+  const summary = document.createElement("div");
+  summary.className = "muted";
+  summary.textContent = `${reviews.length} transactions ready for review`;
+  const actions = document.createElement("div");
+  actions.className = "bulk-toolbar-actions";
+  const selectAll = document.createElement("button");
+  selectAll.type = "button";
+  selectAll.className = "ghost";
+  selectAll.textContent = "Select all";
+  const clearAll = document.createElement("button");
+  clearAll.type = "button";
+  clearAll.className = "ghost";
+  clearAll.textContent = "Clear selection";
+  actions.appendChild(selectAll);
+  actions.appendChild(clearAll);
+  toolbar.appendChild(summary);
+  toolbar.appendChild(actions);
+  container.appendChild(toolbar);
+
+  const list = document.createElement("div");
+  list.className = "bulk-list";
+  container.appendChild(list);
+
+  const setAllChecked = (checked: boolean) => {
+    for (const checkbox of Array.from(list.querySelectorAll<HTMLInputElement>(".bulk-check"))) {
+      checkbox.checked = checked;
+    }
+  };
+  selectAll.addEventListener("click", () => setAllChecked(true));
+  clearAll.addEventListener("click", () => setAllChecked(false));
+
+  for (const review of reviews) {
+    const transaction = review.transaction;
+    const plaidMeta = parsePlaidMetadata(transaction.plaid_metadata);
+    const currencyCode = transaction.currency ?? plaidMeta?.iso_currency_code ?? "USD";
+
+    const row = document.createElement("div");
+    row.className = "bulk-row";
+
+    const updateLabel = document.createElement("label");
+    updateLabel.className = "bulk-update-label";
+    const checkbox = document.createElement("input");
+    checkbox.className = "bulk-check";
+    checkbox.type = "checkbox";
+    checkbox.dataset.transactionId = String(transaction.id);
+    const updateText = document.createElement("span");
+    updateText.textContent = "Update";
+    updateLabel.appendChild(checkbox);
+    updateLabel.appendChild(updateText);
+    row.appendChild(updateLabel);
+
+    const main = document.createElement("div");
+    main.className = "bulk-row-main";
+
+    const rowSummary = document.createElement("div");
+    rowSummary.className = "bulk-row-summary";
+    const fields = [
+      ["Date", transaction.date],
+      ["Payee", transaction.payee ?? "Unknown"],
+      ["Amount", formatAmountText(transaction.amount, currencyCode)],
+      ["Account", transaction.account_name ?? "Unknown"],
+    ];
+    for (const [label, value] of fields) {
+      const field = document.createElement("div");
+      const labelEl = document.createElement("span");
+      labelEl.className = "bulk-field-label";
+      labelEl.textContent = label;
+      const valueEl = document.createElement("span");
+      valueEl.className = "bulk-field-value";
+      valueEl.textContent = value;
+      field.appendChild(labelEl);
+      field.appendChild(valueEl);
+      rowSummary.appendChild(field);
+    }
+    main.appendChild(rowSummary);
+
+    const controls = document.createElement("div");
+    controls.className = "bulk-controls";
+
+    const categoryWrap = document.createElement("div");
+    const categoryLabel = document.createElement("label");
+    categoryLabel.textContent = "Category";
+    const categorySelect = document.createElement("select");
+    categorySelect.dataset.transactionId = String(transaction.id);
+    populateBulkCategorySelect(
+      categorySelect,
+      categories,
+      review.suggestions,
+      review.selectedCategoryId
+    );
+    categoryWrap.appendChild(categoryLabel);
+    categoryWrap.appendChild(categorySelect);
+    controls.appendChild(categoryWrap);
+
+    const notesWrap = document.createElement("div");
+    notesWrap.className = "bulk-notes-wrap";
+    const notesLabel = document.createElement("label");
+    notesLabel.textContent = "Notes";
+    const notesInput = document.createElement("input");
+    notesInput.type = "text";
+    notesInput.className = "bulk-notes";
+    notesInput.dataset.transactionId = String(transaction.id);
+    notesInput.value = transaction.notes ?? "";
+    notesWrap.appendChild(notesLabel);
+    notesWrap.appendChild(notesInput);
+    controls.appendChild(notesWrap);
+
+    main.appendChild(controls);
+    row.appendChild(main);
+    list.appendChild(row);
+  }
+}
+
+async function promptBulkCategoryBatchWithLoading(
+  transactions: LMTransaction[],
+  categories: LMCategory[],
+  provider: ProviderId,
+  model: string,
+  apiKey: string,
+  systemPrompt: string,
+  batchNumber: number,
+  totalBatches: number
+): Promise<BulkCategorizationChoice[] | null> {
+  setBulkDialogMode(true);
+  const txPreview = $("#txPreview");
+  const suggestWrap = $("#suggestWrap");
+  const select = $("#catSelect") as HTMLSelectElement;
+  const notesInput = $("#notesInput") as HTMLInputElement;
+  const modalTitle = $("#modalTitle");
+  const btnSave = $("#saveBtn") as HTMLButtonElement;
+  const btnSkip = $("#skipBtn") as HTMLButtonElement;
+  const btnCancelModal = $("#cancelBtnModal") as HTMLButtonElement;
+
+  modalTitle.textContent = `Bulk Categorize (batch ${batchNumber}/${totalBatches})`;
+  modalTitle.style.color = "";
+  btnSave.textContent = "Submit Changes";
+  btnSkip.textContent = "Skip Batch";
+  btnSave.disabled = true;
+  select.style.display = "none";
+  notesInput.style.display = "none";
+  suggestWrap.textContent = "";
+  txPreview.textContent = "";
+  txPreview.className = "";
+
+  openModal();
+  showModalLoading("Getting AI recommendations...");
+
+  try {
+    const rawSuggestions = await chooseBatchCategoryOptions(
+      provider,
+      model,
+      apiKey,
+      systemPrompt,
+      buildBatchTransactionPrompt(transactions)
+    );
+    const suggestionMap = new Map<number, CategorySuggestion[]>(
+      rawSuggestions.map(result => [
+        result.transactionId,
+        validateCategorySuggestions(result.suggestions, categories),
+      ])
+    );
+    const reviews = transactions.map(transaction => {
+      const suggestions = suggestionMap.get(transaction.id) || [];
+      const selectedCategoryId = suggestions[0]?.name
+        ? matchCategoryId(suggestions[0].name, categories)
+        : null;
+      return { transaction, suggestions, selectedCategoryId };
+    });
+
+    hideModalLoading();
+    btnSave.disabled = false;
+    renderBulkReview(txPreview, reviews, categories);
+
+    return await new Promise<BulkCategorizationChoice[] | null>(resolve => {
+      const onSave = () => {
+        const changes: BulkCategorizationChoice[] = [];
+        for (const checkbox of Array.from(
+          txPreview.querySelectorAll<HTMLInputElement>(".bulk-check")
+        )) {
+          if (!checkbox.checked) continue;
+          const transactionId = Number(checkbox.dataset.transactionId);
+          const categorySelect = txPreview.querySelector<HTMLSelectElement>(
+            `select[data-transaction-id="${transactionId}"]`
+          );
+          const rowNotesInput = txPreview.querySelector<HTMLInputElement>(
+            `textarea[data-transaction-id="${transactionId}"]`
+          );
+          const categoryId = Number(categorySelect?.value || "");
+          if (!Number.isFinite(transactionId) || !Number.isFinite(categoryId) || !categoryId) {
+            continue;
+          }
+          changes.push({
+            transactionId,
+            categoryId,
+            notes: rowNotesInput?.value.trim() || null,
+          });
+        }
+        showModalLoading("Saving selected transactions...");
+        cleanup();
+        resolve(changes);
+      };
+      const onSkip = () => {
+        cleanup();
+        resolve([]);
+      };
+      const onCancel = () => {
+        cancelled = true;
+        cleanup();
+        resolve(null);
+      };
+      const onKey = (event: KeyboardEvent) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          onCancel();
+        }
+      };
+      const cleanup = () => {
+        btnSave.removeEventListener("click", onSave);
+        btnSkip.removeEventListener("click", onSkip);
+        btnCancelModal.removeEventListener("click", onCancel);
+        document.removeEventListener("keydown", onKey);
+      };
+
+      btnSave.addEventListener("click", onSave);
+      btnSkip.addEventListener("click", onSkip);
+      btnCancelModal.addEventListener("click", onCancel);
+      document.addEventListener("keydown", onKey);
+    });
+  } catch (error) {
+    hideModalLoading();
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    log(`Error getting bulk AI suggestions: ${errorMsg}`, "err");
+    modalTitle.textContent = "Bulk AI Error";
+    modalTitle.style.color = "var(--color-error)";
+    txPreview.className = "tx-card";
+    txPreview.textContent = errorMsg;
+    btnSave.disabled = true;
+    return await new Promise<BulkCategorizationChoice[] | null>(resolve => {
+      const onSkip = () => {
+        cleanup();
+        resolve([]);
+      };
+      const onCancel = () => {
+        cancelled = true;
+        cleanup();
+        resolve(null);
+      };
+      const cleanup = () => {
+        btnSkip.removeEventListener("click", onSkip);
+        btnCancelModal.removeEventListener("click", onCancel);
+      };
+      btnSkip.addEventListener("click", onSkip);
+      btnCancelModal.addEventListener("click", onCancel);
+    });
+  } finally {
+    btnSave.textContent = "Save";
+    btnSkip.textContent = "Skip";
+    select.style.display = "";
+    notesInput.style.display = "";
+  }
 }
 
 async function promptUserForCategoryWithLoading(
@@ -825,11 +1381,12 @@ async function promptUserForCategoryWithLoading(
   model: string,
   apiKey: string,
   systemPrompt: string
-): Promise<number | null> {
+): Promise<CategorizationChoice | null> {
   // Set up modal content first
   const txPreview = $("#txPreview");
   const suggestWrap = $("#suggestWrap");
   const select = $("#catSelect") as HTMLSelectElement;
+  const notesInput = $("#notesInput") as HTMLInputElement;
   const modalTitle = $("#modalTitle");
 
   // Reset modal title to default
@@ -844,6 +1401,7 @@ async function promptUserForCategoryWithLoading(
   renderTransactionCard(txPreview, t);
   suggestWrap.textContent = "";
   populateCategorySelect(select, categories);
+  notesInput.value = t.notes ?? "";
 
   // Open modal with transaction info visible
   openModal();
@@ -955,13 +1513,14 @@ async function promptUserForCategory(
   t: LMTransaction,
   categories: LMCategory[],
   suggestions?: CategorySuggestion[]
-): Promise<number | null> {
+): Promise<CategorizationChoice | null> {
   const _modal = $("#modal");
   const suggestWrap = $("#suggestWrap");
   const select = $("#catSelect") as HTMLSelectElement;
   const btnSave = $("#saveBtn") as HTMLButtonElement;
   const btnSkip = $("#skipBtn") as HTMLButtonElement;
   const btnCancelModal = $("#cancelBtnModal") as HTMLButtonElement;
+  const notesInput = $("#notesInput") as HTMLInputElement;
 
   // Clear suggestions and populate with new ones
   suggestWrap.textContent = "";
@@ -1045,12 +1604,12 @@ async function promptUserForCategory(
   if (!isCoarse && window.innerWidth > 640) {
     setTimeout(() => select.focus(), 0);
   }
-  return new Promise<number | null>(resolve => {
+  return new Promise<CategorizationChoice | null>(resolve => {
     const onSave = async () => {
       const val = select.value.trim();
       if (val) {
         showModalLoading("Saving category...");
-        resolve(Number(val));
+        resolve({ categoryId: Number(val), notes: notesInput.value.trim() || null });
       } else {
         resolve(null);
       }
@@ -1070,7 +1629,7 @@ async function promptUserForCategory(
         e.preventDefault();
         onCancel();
       }
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && e.target !== notesInput) {
         e.preventDefault();
         onSave();
       }
@@ -1142,6 +1701,72 @@ function setDefaultsFromLocalStorage() {
   if (!endEl.value) endEl.value = end;
 }
 
+async function runBulkMode(
+  lmToken: string,
+  txs: LMTransaction[],
+  categories: LMCategory[],
+  provider: ProviderId,
+  model: string,
+  apiKey: string,
+  systemPrompt: string
+): Promise<void> {
+  const batchSize = 25;
+  const totalBatches = Math.ceil(txs.length / batchSize);
+  let done = 0;
+
+  for (let i = 0; i < txs.length; i += batchSize) {
+    if (cancelled) {
+      log("Cancelled by user.", "warn");
+      break;
+    }
+
+    const batch = txs.slice(i, i + batchSize);
+    const batchNumber = Math.floor(i / batchSize) + 1;
+    log(
+      `Getting AI recommendations for batch ${batchNumber}/${totalBatches} (${batch.length} transactions)...`
+    );
+
+    const changes = await promptBulkCategoryBatchWithLoading(
+      batch,
+      categories,
+      provider,
+      model,
+      apiKey,
+      systemPrompt,
+      batchNumber,
+      totalBatches
+    );
+
+    if (cancelled || changes === null) {
+      log("Cancelled by user.", "warn");
+      closeModal();
+      break;
+    }
+
+    if (!changes.length) {
+      log(`Skipped batch ${batchNumber}.`, "warn");
+      closeModal();
+      done += batch.length;
+      setBar((done / txs.length) * 100);
+      continue;
+    }
+
+    const txById = new Map(batch.map(transaction => [transaction.id, transaction]));
+    let updated = 0;
+    for (const change of changes) {
+      const transaction = txById.get(change.transactionId);
+      if (!transaction) continue;
+      await updateTransaction(lmToken, transaction.id, change);
+      updated += 1;
+    }
+
+    log(`Updated ${updated} transactions from batch ${batchNumber}.`, "ok");
+    closeModal();
+    done += batch.length;
+    setBar((done / txs.length) * 100);
+  }
+}
+
 async function run() {
   $("#log").textContent = "";
   setBar(0);
@@ -1157,6 +1782,7 @@ async function run() {
   cancelled = false;
   const runBtn = $("#runBtn") as HTMLButtonElement;
   const cancelBtn = $("#cancelBtn") as HTMLButtonElement;
+  const bulkMode = ($("#bulkMode") as HTMLInputElement).checked;
   const onGlobalCancel = () => {
     if (!cancelled) {
       cancelled = true;
@@ -1203,8 +1829,11 @@ async function run() {
     }
     log(`Found ${categories.length} active categories.`, "ok");
 
-    log(`Fetching uncategorized transactions from ${start} to ${end}...`);
-    const txs = await getTransactions(lmToken, start, end);
+    log("Fetching account names...");
+    const accountLookup = await getAccountNameLookup(lmToken);
+
+    log("Fetching uncategorized transactions from " + start + " to " + end + "...");
+    const txs = attachAccountNames(await getTransactions(lmToken, start, end), accountLookup);
     if (!txs.length) {
       log("No uncategorized transactions found in the selected range.", "warn");
       return;
@@ -1213,6 +1842,11 @@ async function run() {
 
     // Build system prompt once for all transactions
     const systemPrompt = buildSystemPrompt(categories);
+    if (bulkMode) {
+      await runBulkMode(lmToken, txs, categories, provider, model, apiKey, systemPrompt);
+      return;
+    }
+
     let done = 0;
     for (const t of txs) {
       if (cancelled) {
@@ -1230,7 +1864,7 @@ async function run() {
         }
 
         // Open modal first, then show loading while getting suggestions
-        const chosenId = await promptUserForCategoryWithLoading(
+        const choice = await promptUserForCategoryWithLoading(
           t,
           categories,
           provider,
@@ -1243,7 +1877,7 @@ async function run() {
           closeModal(); // Ensure modal is closed when cancelled
           break;
         }
-        if (!chosenId) {
+        if (!choice) {
           log(`Skipped: ${title}`, "warn");
           closeModal(); // Close modal when transaction is skipped
           done++;
@@ -1252,8 +1886,9 @@ async function run() {
         }
 
         try {
-          await updateTransactionCategory(lmToken, t.id, chosenId);
-          const catName = categories.find(c => c.id === chosenId)?.name ?? String(chosenId);
+          await updateTransaction(lmToken, t.id, choice);
+          const catName =
+            categories.find(c => c.id === choice.categoryId)?.name ?? String(choice.categoryId);
           log(`Updated ${title} -> ${catName}`, "ok");
         } finally {
           hideModalLoading();

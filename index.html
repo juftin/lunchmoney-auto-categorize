@@ -408,6 +408,11 @@
         box-shadow: var(--shadow-xl);
         color: var(--color-text-primary);
       }
+      .dialog.bulk-dialog {
+        width: min(1200px, 96vw);
+        max-height: 92vh;
+        overflow: auto;
+      }
       .dialog h2 {
         margin: 0 0 0.5rem 0;
       }
@@ -922,6 +927,113 @@
         color: var(--color-text-primary);
         font-style: italic;
       }
+
+      .tx-notes-input {
+        min-height: 2.75rem;
+        resize: vertical;
+        width: 100%;
+      }
+
+      .checkbox-row {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin-bottom: 1rem;
+      }
+      .checkbox-row input {
+        width: auto;
+      }
+      .checkbox-row label {
+        margin: 0;
+        font-weight: 500;
+      }
+
+      .bulk-toolbar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.75rem;
+        margin-bottom: 0.75rem;
+      }
+      .bulk-toolbar-actions {
+        display: flex;
+        gap: 0.5rem;
+      }
+      .bulk-toolbar-actions button {
+        padding: 0.45rem 0.75rem;
+      }
+      .bulk-list {
+        display: grid;
+        gap: 0.75rem;
+        margin-bottom: 1rem;
+      }
+      .bulk-row {
+        display: grid;
+        grid-template-columns: minmax(88px, auto) minmax(0, 1fr);
+        gap: 0.75rem;
+        align-items: start;
+        padding: 0.75rem;
+        border: 1px solid var(--color-border-primary);
+        border-radius: 0.75rem;
+        background: var(--color-bg-tertiary);
+      }
+      .bulk-update-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        margin: 0;
+        color: var(--color-text-primary);
+        font-weight: 600;
+      }
+      .bulk-check {
+        width: 1.15rem;
+        height: 1.15rem;
+      }
+      .bulk-row-main {
+        display: grid;
+        gap: 0.625rem;
+      }
+      .bulk-row-summary {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 0.5rem;
+        font-size: 0.9rem;
+      }
+      .bulk-field-label {
+        color: var(--color-text-secondary);
+        display: block;
+        font-size: 0.75rem;
+        margin-bottom: 0.125rem;
+      }
+      .bulk-field-value {
+        color: var(--color-text-primary);
+        font-weight: 500;
+        overflow-wrap: anywhere;
+      }
+      .bulk-controls {
+        display: grid;
+        grid-template-columns: minmax(260px, 34%) minmax(480px, 1fr);
+        gap: 0.75rem;
+        align-items: end;
+      }
+      .bulk-notes-wrap {
+        min-width: 0;
+      }
+      .bulk-notes {
+        height: 2.75rem;
+        min-height: 2.75rem;
+        resize: horizontal;
+        white-space: nowrap;
+        overflow-x: auto;
+        overflow-y: hidden;
+        width: 100%;
+      }
+      @media (max-width: 760px) {
+        .bulk-row-summary,
+        .bulk-controls {
+          grid-template-columns: 1fr;
+        }
+      }
     </style>
   </head>
   <body>
@@ -1030,6 +1142,11 @@
         </div>
       </div>
 
+      <div class="checkbox-row">
+        <input id="bulkMode" type="checkbox" />
+        <label for="bulkMode">Bulk mode</label>
+      </div>
+
       <div class="button-row">
         <button id="runBtn">Load & Categorize</button>
         <button id="cancelBtn" class="ghost" disabled>Cancel</button>
@@ -1041,7 +1158,7 @@
 
     <!-- Confirmation modal -->
     <div id="modal" class="modal" aria-hidden="true">
-      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div id="dialog" class="dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
         <div id="modalLoading" class="modal-loading">
           <div class="loading-content">
             <div class="loading-spinner"></div>
@@ -1053,6 +1170,12 @@
         <div id="suggestWrap" class="muted" style="margin-bottom: 0.5rem"></div>
         <label for="catSelect">Category</label>
         <select id="catSelect"></select>
+        <label for="notesInput">Notes</label>
+        <textarea
+          id="notesInput"
+          class="tx-notes-input"
+          placeholder="Add transaction notes..."
+        ></textarea>
         <div class="actions">
           <button id="cancelBtnModal" class="ghost">Cancel</button>
           <button id="skipBtn" class="ghost">Skip</button>
